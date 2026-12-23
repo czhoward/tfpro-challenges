@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Create isolated Terraform practice workspaces and check local lab results."""
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKSPACES = ROOT / ".practice" / "workspaces"
+LOCAL_LABS = ("refactor", "csv-rules", "remote-state")
+AWS_LABS = tuple(f"challenge-{number}" for number in range(1, 9))
+
+
+def terraform(directory, *args, capture=False, allowed=(0,)):
+    result = subprocess.run(
+        ["terraform", f"-chdir={directory}", *args],
+        text=True,
+        capture_output=capture,
+        check=False,
+    )
+    if result.returncode not in allowed:
+        detail = (result.stderr or result.stdout).strip() if capture else ""
+        raise RuntimeError(f"terraform {' '.join(args)} failed ({result.returncode}){': ' + detail if detail else ''}")
+    return result
+
+
+def state(directory):
+    return json.loads(terraform(directory, "show", "-json", capture=True).stdout)
+
+
+def resources(document):
+    found = {}
+
+    def visit(module):
+        for resource in module.get("resources", []):
+            found[resource["address"]] = resource
+        for child in module.get("child_modules", []):
+            visit(child)
+
+    visit(document.get("values", {}).get("root_module", {}))
+    return found
+
+
+def initialize(directory):
+    terraform(directory, "init", "-input=false", "-no-color")
+
+
+def copy_aws_challenge(name, target):
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-z", "--", name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Cannot list tracked challenge files: {result.stderr.strip()}")
+    files = [Path(path) for path in result.stdout.split("\0") if path]
+    if not files:
+        raise RuntimeError(f"No tracked files found for {name}.")
+    for path in files:
+        relative = path.relative_to(name)
+        if (".aws" in relative.parts or ".terraform" in relative.parts
+                or ".tfstate" in relative.name or relative.suffix == ".tfplan"):
+            continue
+        source = ROOT / path
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError(f"Tracked challenge file is missing or is a symlink: {source}")
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
+
+def start(name):
+    target = WORKSPACES / name
+    if target.exists():
+        raise RuntimeError(f"{target} already exists; preserve or remove it manually before starting again")
+    WORKSPACES.mkdir(parents=True, exist_ok=True)
+    if name in AWS_LABS:
+        copy_aws_challenge(name, target)
+        print(f"Copied {name} to {target}. Read its instructions and the AWS safety guidance before running Terraform.")
+        return
+
+    shutil.copytree(ROOT / "practice" / "labs" / name, target)
+    if name == "csv-rules":
+        shutil.copyfile(ROOT / "challenge-8" / "sg.csv", target / "sg.csv")
+    if name == "remote-state":
+        network = target / "network"
+        initialize(network)
+        terraform(network, "apply", "-auto-approve", "-input=false", "-no-color")
+        initialize(target / "app")
+    else:
+        initialize(target)
+        if name == "refactor":
+            terraform(target, "apply", "-auto-approve", "-input=false", "-no-color")
+            initial = {
+                address: item["values"]["id"]
+                for address, item in resources(state(target)).items()
+            }
+            (target / ".initial-ids.json").write_text(json.dumps(initial, indent=2) + "\n")
+    print(f"\nReady: {target}\nRead {target / 'TASKS.md'}")
+
+
+def expect(condition, message, failures):
+    if not condition:
+        failures.append(message)
+
+
+def check(name):
+    if name in AWS_LABS:
+        raise RuntimeError("The original AWS challenges require manual assessment; no cloud-resource grader is provided.")
+    target = WORKSPACES / name
+    if not target.is_dir():
+        raise RuntimeError(f"Workspace not found: {target}. Start it first.")
+    directory = target / "app" if name == "remote-state" else target
+    terraform(directory, "validate", "-no-color")
+    result = terraform(directory, "plan", "-detailed-exitcode", "-input=false", "-no-color", allowed=(0, 2))
+    failures = []
+    expect(result.returncode == 0, "Apply your changes and ensure the plan is empty.", failures)
+    document = state(directory)
+    actual = resources(document)
+
+    if name == "refactor":
+        initial = json.loads((target / ".initial-ids.json").read_text())
+        expected = {
+            f'module.services.terraform_data.service["{key}"]': initial[f'terraform_data.service["{key}"]']
+            for key in ("api", "worker")
+        }
+        ids = {address: item["values"]["id"] for address, item in actual.items()}
+        expect(ids == expected, "Both services must be in module.services with their original IDs and no extra resources.", failures)
+        inputs = {address: item["values"].get("input") for address, item in actual.items()}
+        expect(inputs == {
+            'module.services.terraform_data.service["api"]': "frontend",
+            'module.services.terraform_data.service["worker"]': "jobs",
+        }, "Both services must retain their original inputs.", failures)
+        output = document.get("values", {}).get("outputs", {}).get("service_ids", {}).get("value")
+        expect(output == {key: expected[f'module.services.terraform_data.service["{key}"]'] for key in ("api", "worker")},
+               "Root output service_ids must map each service name to its original ID.", failures)
+    elif name == "csv-rules":
+        expected = {
+            "0": ("10.0.1.0/24", 80, 80),
+            "1": ("10.0.2.0/24", 3306, 3306),
+            "2": ("10.0.2.0/24", 5432, 5432),
+            "3": ("10.0.3.0/24", 8080, 8080),
+            "4": ("10.0.3.0/24", 8081, 8085),
+            "5": ("10.0.3.0/24", 443, 443),
+        }
+        rules = {
+            key: {"cidr_block": cidr, "from_port": first, "to_port": last}
+            for key, (cidr, first, last) in expected.items()
+        }
+        output = document.get("values", {}).get("outputs", {}).get("filtered_data", {}).get("value")
+        expect(output == rules, "filtered_data must contain the six expected inbound rules with numeric ports.", failures)
+        inputs = {address: item["values"].get("input") for address, item in actual.items()}
+        wanted = {f'terraform_data.rule["{key}"]': value for key, value in rules.items()}
+        expect(inputs == wanted, "Create exactly one terraform_data.rule instance per inbound row, with the specified input.", failures)
+    else:
+        expected = {"app": "10.0.1.0/24", "database": "10.0.2.0/24"}
+        output = document.get("values", {}).get("outputs", {}).get("subnet_cidrs", {}).get("value")
+        expect(output == expected, "Output subnet_cidrs must contain the network state's subnet CIDRs.", failures)
+        data = actual.get("data.terraform_remote_state.network")
+        expect(data is not None, "Read the network state through data.terraform_remote_state.network.", failures)
+        if data:
+            config = data["values"].get("config") or {}
+            expect(data["values"].get("backend") == "local" and config.get("path") == "../network/terraform.tfstate",
+                   "The remote-state data source must use the specified local backend path.", failures)
+        app = actual.get("terraform_data.app")
+        expect(app is not None and app["values"].get("input") == expected["app"],
+               "terraform_data.app must use the app subnet CIDR.", failures)
+        expect(set(actual) == {"data.terraform_remote_state.network", "terraform_data.app"},
+               "The app state must contain only the required data source and resource.", failures)
+    if failures:
+        for failure in failures:
+            print(f"FAIL: {failure}")
+        return 1
+    print("PASS: all automated checks passed. Review TASKS.md for any remaining manual requirements.")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("list", help="List available labs")
+    for command in ("start", "check"):
+        subparser = subparsers.add_parser(command)
+        subparser.add_argument("lab", choices=LOCAL_LABS + AWS_LABS)
+    args = parser.parse_args()
+    try:
+        if args.command == "list":
+            print("Local (automated checks): " + ", ".join(LOCAL_LABS))
+            print("Original AWS (manual assessment): " + ", ".join(AWS_LABS))
+        elif args.command == "start":
+            start(args.lab)
+        else:
+            return check(args.lab)
+    except (RuntimeError, OSError, json.JSONDecodeError, KeyError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
